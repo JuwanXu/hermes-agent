@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """
 Hermes Agent CLI - Interactive Terminal Interface
+Hermes 的交互式命令行外壳。
 
 A beautiful command-line interface for the Hermes Agent, inspired by Claude Code.
 Features ASCII art branding, interactive REPL, toolset selection, and rich formatting.
+
+从架构分层上看：
+- `run_agent.py` 负责“会话执行”
+- `cli.py` 负责“人与 agent 的终端交互协议”
+- `hermes_cli/*` 则承载配置、主题、命令注册等配套能力
 
 Usage:
     python cli.py                          # Start interactive mode with all tools
@@ -299,6 +305,7 @@ def _get_chrome_debug_candidates(system: str) -> list[str]:
 def load_cli_config() -> Dict[str, Any]:
     """
     Load CLI configuration from config files.
+    加载 CLI 配置，并把“默认值 + 用户配置 + 项目配置 + 环境变量”合并成最终结果。
     
     Config lookup order:
     1. ~/.hermes/config.yaml (user config - preferred)
@@ -312,6 +319,7 @@ def load_cli_config() -> Dict[str, Any]:
     built-in defaults plus the project-level ``cli-config.yaml`` (if any) are used.
     Credentials in ``.env`` are still loaded — this flag only suppresses
     behavioral/config settings.
+    从阅读源码的角度，这个函数相当于 CLI 的配置装配入口。
     """
     # Check user config first ({HERMES_HOME}/config.yaml)
     user_config_path = _hermes_home / 'config.yaml'
@@ -328,6 +336,7 @@ def load_cli_config() -> Dict[str, Any]:
         config_path = project_config_path
 
     # Default configuration
+    # 中文说明：这份 defaults 本质上就是 CLI 侧的配置 schema + 默认值。
     defaults = {
         "model": {
             "default": "",
@@ -5876,19 +5885,25 @@ class HermesCLI:
     def process_command(self, command: str) -> bool:
         """
         Process a slash command.
-        
+        解析并执行 `/xxx` 命令。
+
         Args:
             command: The command string (starting with /)
             
         Returns:
             bool: True to continue, False to exit
+        中文说明：命令解析分两步：
+        1. 先通过中央注册表把 alias 解析成 canonical name
+        2. 再在这里做具体分发
         """
         # Lowercase only for dispatch matching; preserve original case for arguments
+        # 中文说明：这里只归一化命令词本身，避免误改后面的自由文本参数。
         cmd_lower = command.lower().strip()
         cmd_original = command.strip()
 
         # Resolve aliases via central registry so adding an alias is a one-line
         # change in hermes_cli/commands.py instead of touching every dispatch site.
+        # 中文说明：别名统一从注册中心解析，避免 CLI / gateway / help / autocomplete 多处重复维护。
         from hermes_cli.commands import resolve_command as _resolve_cmd
         _base_word = cmd_lower.split()[0].lstrip("/")
         _cmd_def = _resolve_cmd(_base_word)

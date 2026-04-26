@@ -1,8 +1,12 @@
 """Central registry for all hermes-agent tools.
+Hermes 工具系统的中央注册表。
 
 Each tool file calls ``registry.register()`` at module level to declare its
 schema, handler, toolset membership, and availability check.  ``model_tools.py``
 queries the registry instead of maintaining its own parallel data structures.
+
+这里的设计核心是：工具模块在 import 时自注册，调度层只读取注册表，
+从而把“工具实现”和“工具发现/调用”解耦开来。
 
 Import chain (circular-import safe):
     tools/registry.py  (no imports from model_tools or tool files)
@@ -54,7 +58,11 @@ def _module_registers_tools(module_path: Path) -> bool:
 
 
 def discover_builtin_tools(tools_dir: Optional[Path] = None) -> List[str]:
-    """Import built-in self-registering tool modules and return their module names."""
+    """Import built-in self-registering tool modules and return their module names.
+
+    中文说明：扫描 `tools/*.py`，只导入那些顶层显式调用了
+    `registry.register(...)` 的模块，避免把普通 helper 文件也当成工具。
+    """
     tools_path = Path(tools_dir) if tools_dir is not None else Path(__file__).resolve().parent
     module_names = [
         f"tools.{path.stem}"
@@ -98,7 +106,11 @@ class ToolEntry:
 
 
 class ToolRegistry:
-    """Singleton registry that collects tool schemas + handlers from tool files."""
+    """Singleton registry that collects tool schemas + handlers from tool files.
+
+    中文说明：这是运行期唯一可信的工具元数据来源。
+    后续 schema 收集、可用性检查、调用分发都围绕它展开。
+    """
 
     def __init__(self):
         self._tools: Dict[str, ToolEntry] = {}
@@ -186,7 +198,11 @@ class ToolRegistry:
         emoji: str = "",
         max_result_size_chars: int | float | None = None,
     ):
-        """Register a tool.  Called at module-import time by each tool file."""
+        """Register a tool.  Called at module-import time by each tool file.
+
+        中文说明：工具注册发生在模块导入阶段，而不是应用启动后再集中声明。
+        这让扩展成本更低，但也要求 import 顺序和循环依赖必须控制好。
+        """
         with self._lock:
             existing = self._tools.get(name)
             if existing and existing.toolset != toolset:
@@ -260,6 +276,12 @@ class ToolRegistry:
 
         Only tools whose ``check_fn()`` returns True (or have no check_fn)
         are included.
+
+        中文说明：这里返回的不是“注册过的全部工具”，而是：
+        1. 在调用方请求范围内
+        2. 当前环境检查通过
+        3. 能被模型真实看到
+        的工具 schema。
         """
         result = []
         check_results: Dict[Callable, bool] = {}
@@ -281,6 +303,7 @@ class ToolRegistry:
                         logger.debug("Tool %s unavailable (check failed)", name)
                     continue
             # Ensure schema always has a "name" field — use entry.name as fallback
+            # 中文说明：`name` 是模型侧识别工具的关键主键，缺失时统一兜底。
             schema_with_name = {**entry.schema, "name": entry.name}
             result.append({"type": "function", "function": schema_with_name})
         return result
@@ -295,12 +318,18 @@ class ToolRegistry:
         * Async handlers are bridged automatically via ``_run_async()``.
         * All exceptions are caught and returned as ``{"error": "..."}``
           for consistent error format.
+
+        中文说明：这里故意保持很薄，只做“最后一跳”分发。
+        更复杂的权限、hook、预算、上下文逻辑放在 `model_tools.py` 或 agent loop，
+        避免注册中心变成新的大杂烩。
         """
         entry = self.get_entry(name)
         if not entry:
             return json.dumps({"error": f"Unknown tool: {name}"})
         try:
             if entry.is_async:
+                # 中文说明：异步 handler 统一经过桥接层执行，
+                # 这样工具作者不需要关心自己被谁、在哪个线程里调用。
                 from model_tools import _run_async
                 return _run_async(entry.handler(args, **kwargs))
             return entry.handler(args, **kwargs)

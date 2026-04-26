@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """
 Model Tools Module
+工具编排层 / 工具调度总线。
 
 Thin orchestration layer over the tool registry. Each tool file in tools/
 self-registers its schema, handler, and metadata via tools.registry.register().
 This module triggers discovery (by importing all tool modules), then provides
 the public API that run_agent.py, cli.py, batch_runner.py, and the RL
 environments consume.
+
+阅读时可以这样理解：
+- `tools/registry.py` 是注册中心
+- `model_tools.py` 是 dispatcher + façade
+- `run_agent.py` 则是上层 orchestrator
 
 Public API (signatures preserved from the original 2,400-line version):
     get_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode) -> list
@@ -35,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 # =============================================================================
 # Async Bridging  (single source of truth -- used by registry.dispatch too)
+# 中文说明：Hermes 的很多 tool handler 是同步入口、异步实现。
+# 这一层负责把 sync/async 桥接好，避免 event loop 生命周期混乱。
 # =============================================================================
 
 _tool_loop = None          # persistent loop for the main (CLI) thread
@@ -49,6 +57,8 @@ def _get_tool_loop():
     *closes* a fresh loop every time) prevents "Event loop is closed"
     errors that occur when cached httpx/AsyncOpenAI clients attempt to
     close their transport on a dead loop during garbage collection.
+    中文说明：主线程复用一个长期存活的事件循环，
+    避免每次 `asyncio.run()` 都创建/销毁 loop，导致缓存的异步客户端清理时报错。
     """
     global _tool_loop
     with _tool_loop_lock:
@@ -70,6 +80,8 @@ def _get_worker_loop():
 
     By keeping the loop alive for the thread's lifetime, cached clients
     stay valid and their cleanup runs on a live loop.
+    中文说明：并行工具执行时，每个 worker 线程各自持有一个 loop，
+    这样既避免和主线程争用，也避免 loop 被提前关闭。
     """
     loop = getattr(_worker_thread_local, 'loop', None)
     if loop is None or loop.is_closed():
@@ -100,6 +112,9 @@ def _run_async(coro):
     handlers. The RL paths (agent_loop.py, tool_context.py) also provide
     outer thread-pool wrapping as defense-in-depth, but each handler is
     self-protecting via this function.
+    中文说明：这是 sync -> async 的唯一桥接入口。
+    理解这个函数后，就更容易看懂为什么 Hermes 能在 CLI、gateway、子线程里
+    都稳定执行异步工具。
     """
     try:
         loop = asyncio.get_running_loop()
@@ -134,6 +149,7 @@ def _run_async(coro):
 
 # =============================================================================
 # Tool Discovery  (importing each module triggers its registry.register calls)
+# 中文说明：这里没有手工维护“工具导入列表”，而是通过导入模块触发自注册。
 # =============================================================================
 
 discover_builtin_tools()
@@ -163,6 +179,7 @@ TOOLSET_REQUIREMENTS: Dict[str, dict] = registry.get_toolset_requirements()
 
 # Resolved tool names from the last get_tool_definitions() call.
 # Used by code_execution_tool to know which tools are available in this session.
+# 中文说明：这是一次“最近解析结果缓存”，给 execute_code 这类能力感知当前会话可用工具。
 _last_resolved_tool_names: List[str] = []
 
 
@@ -217,8 +234,13 @@ def get_tool_definitions(
 
     Returns:
         Filtered list of OpenAI-format tool definitions.
+    中文说明：这个函数做了两件事：
+    1. 根据启用/禁用的 toolset 解析出本轮允许的工具集合
+    2. 把这些工具转换成模型 API 需要的 schema 列表
     """
     # Determine which tool names the caller wants
+    # 中文说明：这一段先解决“范围问题”：
+    # 当前会话理论上允许哪些工具出现，还没有进入最终可用性过滤。
     tools_to_include: set = set()
 
     if enabled_toolsets is not None:
@@ -268,12 +290,16 @@ def get_tool_definitions(
     # other toolset.
 
     # Ask the registry for schemas (only returns tools whose check_fn passes)
+    # 中文说明：到了这里才真正进入“环境可用性”判断。
+    # 因此返回结果才是本轮实际暴露给模型的工具集合。
     filtered_tools = registry.get_definitions(tools_to_include, quiet=quiet_mode)
 
     # The set of tool names that actually passed check_fn filtering.
     # Use this (not tools_to_include) for any downstream schema that references
     # other tools by name — otherwise the model sees tools mentioned in
     # descriptions that don't actually exist, and hallucinates calls to them.
+    # 中文说明：这里区分“理论允许”与“实际可用”非常关键，
+    # 否则 schema 文案会把模型带偏，导致调用不存在的工具。
     available_tool_names = {t["function"]["name"] for t in filtered_tools}
 
     # Rebuild execute_code schema to only list sandbox tools that are actually
@@ -518,16 +544,22 @@ def handle_function_call(
         Function result as a JSON string.
     """
     # Coerce string arguments to their schema-declared types (e.g. "42"→42)
+    # 中文说明：模型吐出来的参数经常是“长得像 JSON、其实全是字符串”的半结构化结果，
+    # 这里先按 schema 做一次类型纠正，减少工具内部自己兜底的负担。
     function_args = coerce_tool_args(function_name, function_args)
 
     try:
         if function_name in _AGENT_LOOP_TOOLS:
+            # 中文说明：有些“工具”逻辑实际上属于 agent 主循环自己的控制面，
+            # 不能从通用 dispatcher 直接执行，否则会破坏会话状态机。
             return json.dumps({"error": f"{function_name} must be handled by the agent loop"})
 
         # Check plugin hooks for a block directive (unless caller already
         # checked — e.g. run_agent._invoke_tool passes skip=True to
         # avoid double-firing the hook).
         if not skip_pre_tool_call_hook:
+            # 中文说明：先给插件层一个“拦截机会”。
+            # 这和 Web 框架里的中间件/guard 很像，可用于审计、阻断、审批等。
             block_message: Optional[str] = None
             try:
                 from hermes_cli.plugins import get_pre_tool_call_block_message
@@ -562,6 +594,8 @@ def handle_function_call(
         # Notify the read-loop tracker when a non-read/search tool runs,
         # so the *consecutive* counter resets (reads after other work are fine).
         if function_name not in _READ_SEARCH_TOOLS:
+            # 中文说明：读文件/搜索类工具允许连续使用；
+            # 一旦执行了“非只读操作”，就重置只读循环检测状态。
             try:
                 from tools.file_tools import notify_other_tool_call
                 notify_other_tool_call(task_id or "default")
@@ -577,6 +611,8 @@ def handle_function_call(
         # unaffected by wall-clock adjustments during the call.
         _dispatch_start = time.monotonic()
         if function_name == "execute_code":
+            # 中文说明：`execute_code` 是“工具中的工具”。
+            # 它会在沙箱里再生成一层可调用工具，所以必须显式传入本轮允许的工具白名单。
             # Prefer the caller-provided list so subagents can't overwrite
             # the parent's tool set via the process-global.
             sandbox_enabled = enabled_tools if enabled_tools is not None else _last_resolved_tool_names
@@ -607,6 +643,14 @@ def handle_function_call(
             )
         except Exception:
             pass
+
+        # 中文说明：到这里为止，通用调度层的职责基本完成：
+        # 1. 参数纠正
+        # 2. 前置 hook / 阻断
+        # 3. 调注册表执行
+        # 4. 记录耗时
+        # 5. 触发后置 hook
+        # 接下来就是把结果原样交还给上层 agent loop。
 
         # Generic tool-result canonicalization seam: plugins receive the
         # final result string (JSON, usually) and may replace it by

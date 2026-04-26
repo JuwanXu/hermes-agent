@@ -1,4 +1,5 @@
 """Centralized logging setup for Hermes Agent.
+Hermes 的集中式日志初始化模块。
 
 Provides a single ``setup_logging()`` entry point that both the CLI and
 gateway call early in their startup path.  All log files live under
@@ -12,15 +13,9 @@ Log files produced:
 All files use ``RotatingFileHandler`` with ``RedactingFormatter`` so
 secrets are never written to disk.
 
-Component separation:
-    gateway.log only receives records from ``gateway.*`` loggers —
-    platform adapters, session management, slash commands, delivery.
-    agent.log remains the catch-all (everything goes there).
-
-Session context:
-    Call ``set_session_context(session_id)`` at the start of a conversation
-    and ``clear_session_context()`` when done.  All log lines emitted on
-    that thread will include ``[session_id]`` for filtering/correlation.
+中文说明：
+- 这里统一配置日志格式、滚动策略、脱敏逻辑
+- 线程级 session context 让一次对话的日志可以被单独追踪
 """
 
 import logging
@@ -38,6 +33,7 @@ from hermes_constants import get_config_path, get_hermes_home
 _logging_initialized = False
 
 # Thread-local storage for per-conversation session context.
+# 中文说明：同一进程可能同时跑多个会话，所以 session 标签放在线程局部变量里。
 _session_context = threading.local()
 
 # Default log format — includes timestamp, level, optional session tag,

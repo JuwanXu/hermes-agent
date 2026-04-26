@@ -1,7 +1,9 @@
 """Shared constants for Hermes Agent.
+Hermes 的基础常量与路径辅助函数。
 
 Import-safe module with no dependencies — can be imported from anywhere
 without risk of circular imports.
+中文说明：这个文件刻意保持“零业务依赖”，方便在任意模块安全导入。
 """
 
 import os
@@ -13,6 +15,8 @@ def get_hermes_home() -> Path:
 
     Reads HERMES_HOME env var, falls back to ~/.hermes.
     This is the single source of truth — all other copies should import this.
+    中文说明：这是全项目路径定位的单一事实来源。
+    只要涉及 `~/.hermes`，都应该优先走这里，避免破坏 profile 隔离。
     """
     val = os.environ.get("HERMES_HOME", "").strip()
     return Path(val) if val else Path.home() / ".hermes"
@@ -104,6 +108,7 @@ def display_hermes_home() -> str:
     Use this in **user-facing** print/log messages instead of hardcoding
     ``~/.hermes``.  For code that needs a real ``Path``, use
     :func:`get_hermes_home` instead.
+    中文说明：给“面向用户的提示文案”使用；真正读写文件仍应使用 `get_hermes_home()`。
     """
     home = get_hermes_home()
     try:

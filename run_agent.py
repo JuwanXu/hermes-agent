@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
 AI Agent Runner with Tool Calling
+支持工具调用的 AI Agent 运行核心。
 
 This module provides a clean, standalone agent that can execute AI models
 with tool calling capabilities. It handles the conversation loop, tool execution,
 and response management.
+本模块提供 Hermes 的核心 Agent 实现，负责把「模型调用、工具调用、上下文管理、
+重试恢复、会话持久化」串成一个完整回合。
 
 Features:
 - Automatic tool calling loop until completion
@@ -13,9 +16,14 @@ Features:
 - Message history management
 - Support for multiple model providers
 
+核心阅读提示：
+- `AIAgent.run_conversation()` 是整个项目最重要的主执行循环。
+- `model_tools.py` 负责工具总线式调度。
+- `tools/*.py` 通过注册中心动态挂载，整体是可扩展的插件式结构。
+
 Usage:
     from run_agent import AIAgent
-    
+
     agent = AIAgent(base_url="http://localhost:30000/v1", model="claude-opus-4-20250514")
     response = agent.run_conversation("Tell me about the latest Python updates")
 """
@@ -813,6 +821,10 @@ class AIAgent:
 
     This class manages the conversation flow, tool execution, and response handling
     for AI models that support function calling.
+    这是 Hermes 的“会话执行器”。
+    你可以把它看成一个有状态的 orchestrator：
+    负责拼 system prompt、发起模型请求、执行工具、处理重试/压缩上下文，
+    最后把结果和会话状态落盘。
     """
 
     _TOOL_CALL_ARGUMENTS_CORRUPTION_MARKER = (
@@ -896,6 +908,14 @@ class AIAgent:
     ):
         """
         Initialize the AI Agent.
+        初始化 Agent 运行时。
+
+        从源码学习角度，建议重点关注几类参数：
+        1. 模型路由：`base_url` / `provider` / `api_mode` / `model`
+        2. 工具范围：`enabled_toolsets` / `disabled_toolsets`
+        3. 会话环境：`session_id` / `platform` / `session_db`
+        4. 回调接口：`tool_*_callback` / `thinking_callback` / `status_callback`
+        5. 上下文策略：`skip_context_files` / `skip_memory` / `prefill_messages`
 
         Args:
             base_url (str): Base URL for the model API (optional)
@@ -942,6 +962,8 @@ class AIAgent:
         self.max_iterations = max_iterations
         # Shared iteration budget — parent creates, children inherit.
         # Consumed by every LLM turn across parent + all subagents.
+        # 中文说明：这里像“总请求预算计数器”。
+        # 父 agent 和子 agent 都会消耗它，用来防止代理陷入无限工具循环。
         self.iteration_budget = iteration_budget or IterationBudget(max_iterations)
         self.tool_delay = tool_delay
         self.save_trajectories = save_trajectories
@@ -960,6 +982,7 @@ class AIAgent:
         # raw ANSI status lines are routed through prompt_toolkit's renderer
         # instead of going directly to stdout where patch_stdout's StdoutProxy
         # would mangle the escape sequences.  None = use builtins.print.
+        # 中文说明：CLI 会把输出函数替换掉，避免直接写 stdout 时把终端控制序列打坏。
         self._print_fn = None
         self.background_review_callback = None  # Optional sync callback for gateway delivery
         self.skip_context_files = skip_context_files
@@ -969,6 +992,7 @@ class AIAgent:
         self.log_prefix_chars = log_prefix_chars
         self.log_prefix = f"{log_prefix} " if log_prefix else ""
         # Store effective base URL for feature detection (prompt caching, reasoning, etc.)
+        # 中文说明：后面很多能力分支不是只看 provider，而是结合 base_url 特征自动探测。
         self.base_url = base_url or ""
         provider_name = provider.strip().lower() if isinstance(provider, str) and provider.strip() else None
         self.provider = provider_name or ""
@@ -1009,6 +1033,7 @@ class AIAgent:
 
         # Eagerly warm the transport cache so import errors surface at init,
         # not mid-conversation.  Also validates the api_mode is registered.
+        # 中文说明：把“适配器是否可用”的问题前置到初始化阶段，避免聊到一半才炸。
         try:
             self._get_transport()
         except Exception:
@@ -9169,6 +9194,9 @@ class AIAgent:
     ) -> Dict[str, Any]:
         """
         Run a complete conversation with tool calling until completion.
+        这是整个项目最值得精读的方法之一：
+        它就是 Hermes 的主执行循环，负责把“用户输入 -> 模型 -> 工具 -> 模型 -> 最终回复”
+        反复推进直到收敛。
 
         Args:
             user_message (str): The user's message/question
@@ -9192,6 +9220,7 @@ class AIAgent:
 
         # Tag all log records on this thread with the session ID so
         # ``hermes logs --session <id>`` can filter a single conversation.
+        # 中文说明：这里给当前线程打上 session 标签，后续日志可以按会话过滤。
         from hermes_logging import set_session_context
         set_session_context(self.session_id)
 
@@ -9203,6 +9232,7 @@ class AIAgent:
         # Sanitize surrogate characters from user input.  Clipboard paste from
         # rich-text editors (Google Docs, Word, etc.) can inject lone surrogates
         # that are invalid UTF-8 and crash JSON serialization in the OpenAI SDK.
+        # 中文说明：这是输入清洗层，避免“看不见的脏字符”把 JSON 序列化打崩。
         if isinstance(user_message, str):
             user_message = _sanitize_surrogates(user_message)
         if isinstance(persist_user_message, str):
@@ -9223,6 +9253,7 @@ class AIAgent:
         self._persist_user_message_idx = None
         self._persist_user_message_override = persist_user_message
         # Generate unique task_id if not provided to isolate VMs between concurrent tasks
+        # 中文说明：task_id 更像“本轮执行上下文 ID”，不是用户会话 ID。
         effective_task_id = task_id or str(uuid.uuid4())
         # Expose the active task_id so tools running mid-turn (e.g. delegate_task
         # in delegate_tool.py) can identify this agent for the cross-agent file
@@ -9232,6 +9263,7 @@ class AIAgent:
         
         # Reset retry counters and iteration budget at the start of each turn
         # so subagent usage from a previous turn doesn't eat into the next one.
+        # 中文说明：这里是在“回合边界”做清零，防止上一轮的失败状态污染下一轮。
         self._invalid_tool_retries = 0
         self._invalid_json_retries = 0
         self._empty_content_retries = 0
@@ -9280,6 +9312,7 @@ class AIAgent:
         )
 
         # Initialize conversation (copy to avoid mutating the caller's list)
+        # 中文说明：这里显式 copy，避免函数内部直接修改外部传进来的 history。
         messages = list(conversation_history) if conversation_history else []
 
         # Hydrate todo store from conversation history (gateway creates a fresh
@@ -9325,6 +9358,9 @@ class AIAgent:
         # Built once on first call, reused for all subsequent calls.
         # Only rebuilt after context compression events (which invalidate
         # the cache and reload memory from disk).
+        # 中文说明：这是 Hermes 很关键的设计点。
+        # system prompt 尽量跨轮次保持稳定，以便命中 Anthropic/OpenAI 一类前缀缓存，
+        # 否则成本和延迟都会明显上升。
         #
         # For continuing sessions (gateway creates a fresh AIAgent per
         # message), we load the stored system prompt from the session DB
@@ -9380,6 +9416,8 @@ class AIAgent:
         # while having a large existing session — compress proactively rather
         # than waiting for an API error (which might be caught as a non-retryable
         # 4xx and abort the request entirely).
+        # 中文说明：这相当于进入主循环前先做一次“上下文体检”，
+        # 防止切换到小上下文模型后直接在第一次 API 调用时报错。
         if (
             self.compression_enabled
             and len(messages) > self.context_compressor.protect_first_n
@@ -9445,6 +9483,8 @@ class AIAgent:
         # Fired once per turn before the tool-calling loop.  Plugins can
         # return a dict with a ``context`` key (or a plain string) whose
         # value is appended to the current turn's user message.
+        # 中文说明：插件上下文被注入到 user message，而不是 system prompt，
+        # 这是为了不破坏 prompt cache 的前缀稳定性。
         #
         # Context is ALWAYS injected into the user message, never the
         # system prompt.  This preserves the prompt cache prefix — the
@@ -9478,6 +9518,8 @@ class AIAgent:
             logger.warning("pre_llm_call hook failed: %s", exc)
 
         # Main conversation loop
+        # 中文说明：下面开始进入 Agent 的核心 while-loop。
+        # 读源码时建议重点跟踪：消息列表如何增长、工具结果如何回填、何时退出循环。
         api_call_count = 0
         final_response = None
         interrupted = False
@@ -9528,6 +9570,11 @@ class AIAgent:
                 pass
 
         while (api_call_count < self.max_iterations and self.iteration_budget.remaining > 0) or self._budget_grace_call:
+            # 中文说明：这是整个 agent 的主执行循环。
+            # 每一轮都对应“一次面向模型的请求机会”，可能产生：
+            # 1. 最终文本回复
+            # 2. 一批工具调用
+            # 3. 需要重试/压缩上下文/切换 fallback 的中间状态
             # Reset per-turn checkpoint dedup so each iteration can take one snapshot
             self._checkpoint_mgr.new_turn()
 
@@ -9639,6 +9686,9 @@ class AIAgent:
                         self._pending_steer = (existing + "\n" + _pre_api_steer) if existing else _pre_api_steer
 
             # Prepare messages for API call
+            # 中文说明：从这里开始，`messages` 会被复制、清洗、补充上下文，
+            # 生成本次真正送进模型的 `api_messages`。原始历史尽量不直接改，
+            # 这样持久化记录和下一轮状态仍然保持稳定。
             # If we have an ephemeral system prompt, prepend it to the messages
             # Note: Reasoning is embedded in content via <think> tags for trajectory storage.
             # However, providers like Moonshot AI require a separate 'reasoning_content' field
@@ -9705,6 +9755,8 @@ class AIAgent:
             # Ephemeral additions are API-call-time only (not persisted to session DB).
             # External recall context is injected into the user message, not the system
             # prompt, so the stable cache prefix remains unchanged.
+            # 中文说明：system prompt 的稳定性直接影响缓存命中率，
+            # 所以这里只做最小必要的 API 调用期拼接。
             effective_system = active_system_prompt or ""
             if self.ephemeral_system_prompt:
                 effective_system = (effective_system + "\n\n" + self.ephemeral_system_prompt).strip()
@@ -9740,6 +9792,8 @@ class AIAgent:
             # results before sending to the API.  Runs unconditionally — not
             # gated on context_compressor — so orphans from session loading or
             # manual message manipulation are always caught.
+            # 中文说明：这一步是在发请求前做“消息结构修复”，
+            # 防止历史中出现不成对的 tool call / tool result，导致 provider 拒绝请求。
             api_messages = self._sanitize_api_messages(api_messages)
 
             # Normalize message whitespace and tool-call JSON for consistent
@@ -9832,6 +9886,9 @@ class AIAgent:
             api_kwargs = None  # Guard against UnboundLocalError in except handler
 
             while retry_count < max_retries:
+                # 中文说明：内层循环是“单次 API 调用的重试层”。
+                # 外层循环控制整个回合的推进，内层循环负责处理当前这次请求的
+                # 网络问题、限流、上下文问题、认证问题等恢复逻辑。
                 # ── Nous Portal rate limit guard ──────────────────────
                 # If another session already recorded that Nous is rate-
                 # limited, skip the API call entirely.  Each attempt

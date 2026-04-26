@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
 Toolsets Module
+工具集合定义模块。
 
 This module provides a flexible system for defining and managing tool aliases/toolsets.
 Toolsets allow you to group tools together for specific scenarios and can be composed
 from individual tools or other toolsets.
+
+你可以把 toolset 理解成“能力包”：
+它不是具体工具实现，而是给 Agent 挑选一组可用工具的配置层。
 
 Features:
 - Define custom toolsets with specific tools
@@ -12,15 +16,6 @@ Features:
 - Built-in common toolsets for typical use cases
 - Easy extension for new toolsets
 - Support for dynamic toolset resolution
-
-Usage:
-    from toolsets import get_toolset, resolve_toolset, get_all_toolsets
-    
-    # Get tools for a specific toolset
-    tools = get_toolset("research")
-    
-    # Resolve a toolset to get all tool names (including from composed toolsets)
-    all_tools = resolve_toolset("full_stack")
 """
 
 from typing import List, Dict, Any, Set, Optional
@@ -28,6 +23,7 @@ from typing import List, Dict, Any, Set, Optional
 
 # Shared tool list for CLI and all messaging platform toolsets.
 # Edit this once to update all platforms simultaneously.
+# 中文说明：这是 Hermes 默认“全家桶”工具列表，CLI 和各类消息平台会复用它。
 _HERMES_CORE_TOOLS = [
     # Web
     "web_search", "web_extract",

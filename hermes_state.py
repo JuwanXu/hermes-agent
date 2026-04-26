@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
 SQLite State Store for Hermes Agent.
+Hermes 的会话状态存储层。
 
 Provides persistent session storage with FTS5 full-text search, replacing
 the per-session JSONL file approach. Stores session metadata, full message
 history, and model configuration for CLI and gateway sessions.
+
+如果你熟悉后端服务，这里就像一个轻量的 session store + message store：
+前台是 CLI / gateway / agent loop，后台由 SQLite 负责持久化和检索。
 
 Key design decisions:
 - WAL mode for concurrent readers + one writer (gateway multi-platform)
@@ -98,6 +102,13 @@ CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
 """
 
+# 中文说明：
+# - `sessions` 表存会话级元信息
+# - `messages` 表存逐条消息明细
+# - `state_meta` 表存少量全局状态
+# - FTS5 虚表只索引 message content，用于全文检索历史对话
+# 这是一个很典型的“主表 + 明细表 + 搜索索引”本地存储模型。
+
 FTS_SQL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,
@@ -126,9 +137,11 @@ class SessionDB:
 
     Thread-safe for the common gateway pattern (multiple reader threads,
     single writer via WAL mode). Each method opens its own cursor.
+    中文说明：这是 Hermes 的本地“数据库访问层”，负责会话、消息、搜索索引。
     """
 
     # ── Write-contention tuning ──
+    # 中文说明：这里专门针对多进程/多线程竞争 SQLite 写锁做了调优。
     # With multiple hermes processes (gateway + CLI sessions + worktree agents)
     # all sharing one state.db, WAL write-lock contention causes visible TUI
     # freezes.  SQLite's built-in busy handler uses a deterministic sleep
@@ -149,6 +162,8 @@ class SessionDB:
 
         self._lock = threading.Lock()
         self._write_count = 0
+        # 中文说明：这里持有一个长生命周期连接，并配合 WAL + 自己的写重试策略使用。
+        # 这样可以减少频繁建连的开销，也方便统一控制锁竞争行为。
         self._conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -183,6 +198,9 @@ class SessionDB:
         SQLite's built-in deterministic backoff creates.
 
         Returns whatever *fn* returns.
+
+        中文说明：把写事务统一包一层，是为了把“抢锁 / 重试 / 回滚 / checkpoint”
+        这些横切逻辑集中起来，业务方法就不用每次自己处理。
         """
         last_err: Optional[Exception] = None
         for attempt in range(self._WRITE_MAX_RETRIES):
@@ -259,6 +277,8 @@ class SessionDB:
 
     def _init_schema(self):
         """Create tables and FTS if they don't exist, run migrations."""
+        # 中文说明：这个函数相当于状态库的 bootstrap 入口，
+        # 负责把“表结构存在、版本正确、索引和搜索表可用”这些前提一次性准备好。
         cursor = self._conn.cursor()
 
         cursor.executescript(SCHEMA_SQL)
@@ -1677,4 +1697,3 @@ class SessionDB:
             result["error"] = str(exc)
 
         return result
-
